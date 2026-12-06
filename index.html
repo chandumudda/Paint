@@ -8,7 +8,8 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="app-shell">
+  <div id="auth-root" class="auth-root"></div>
+  <div class="app-shell" id="app-shell" hidden>
     <aside class="sidebar">
       <a class="brand" href="#overview" aria-label="Coatline overview">
         <span class="brand-mark">C<span></span></span>
@@ -26,9 +27,9 @@
       <header class="topbar">
         <div class="breadcrumbs"><span>Coatline</span><span class="crumb-slash">/</span><strong id="page-crumb">Overview</strong></div>
         <div class="topbar-actions">
-          <label class="role-switch"><span>VIEW AS</span><select id="role-select" aria-label="Switch user role"><option>Admin</option><option>Super Admin</option><option>Accountant</option><option>Labour</option></select></label>
           <button class="icon-button notification-button" type="button" aria-label="Notifications" data-action="notifications"><span class="bell-icon">◌</span><i></i></button>
           <div class="user-chip"><span class="avatar" id="user-avatar">AK</span><span class="user-name" id="user-name">Aarav K.<small id="user-role">Administrator</small></span><span class="chevron">⌄</span></div>
+          <button class="button button-secondary button-small" type="button" data-action="logout">Sign out</button>
         </div>
       </header>
       <section id="page-content" class="page-content" aria-live="polite"></section>

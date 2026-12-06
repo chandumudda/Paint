@@ -38,20 +38,28 @@ const seedState = () => ({
 function loadState() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (saved && Array.isArray(saved.projects) && Array.isArray(saved.materials)) {
-      const restored = { ...seedState(), ...saved };
-      restored.receipts ||= [];
-      restored.materials.forEach(item => {
-        item.active = item.active !== false;
-        item.quantityReceived ??= item.stock;
-      });
-      return restored;
-    }
+    if (saved && Array.isArray(saved.projects) && Array.isArray(saved.materials)) return normalizeState(saved);
   } catch (error) { console.warn('Could not load saved Coatline data.', error); }
   return seedState();
 }
 
-let state = loadState();
+function normalizeState(saved) {
+  const restored = { ...seedState(), ...saved };
+  restored.receipts ||= [];
+  restored.materials.forEach(item => {
+    item.active = item.active !== false;
+    item.quantityReceived ??= item.stock;
+  });
+  return restored;
+}
+
+let state = seedState();
+let sessionUser = null;
+let teamUsers = [];
+let teamRoster = [];
+let serverRevision = 0;
+let syncQueue = Promise.resolve();
+let syncBlocked = false;
 let currentPage = 'overview';
 let projectSearch = '';
 let materialSearch = '';
@@ -60,7 +68,6 @@ let materialView = 'active';
 let reportFilters = { projectId: '', from: '', to: '', groupBy: 'product-project' };
 
 const roleLabels = { 'Super Admin': 'Super administrator', Admin: 'Administrator', Accountant: 'Accountant', Labour: 'Site labour' };
-const users = { 'Super Admin': { name: 'Meera Shah', initials: 'MS' }, Admin: { name: 'Aarav K.', initials: 'AK' }, Accountant: { name: 'Nisha P.', initials: 'NP' }, Labour: { name: 'Ravi Kumar', initials: 'RK' } };
 const allNav = [
   { id: 'overview', label: 'Overview', icon: '⌂', roles: ['Super Admin', 'Admin', 'Accountant', 'Labour'] },
   { id: 'projects', label: 'Projects & sites', icon: '▦', roles: ['Super Admin', 'Admin', 'Accountant', 'Labour'] },
@@ -80,6 +87,27 @@ const canManage = () => ['Super Admin', 'Admin'].includes(state.role);
 
 function persist() {
   localStorage.setItem(STORE_KEY, JSON.stringify(state));
+  const snapshot = JSON.parse(JSON.stringify(state));
+  syncQueue = syncQueue.then(async () => {
+    if (syncBlocked) return;
+    const response = await fetch('/api/state', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: serverRevision, state: snapshot })
+    });
+    if (response.status === 409) {
+      syncBlocked = true;
+      throw new Error('Workspace data changed in another session. Reload to get the latest copy.');
+    }
+    if (!response.ok) throw new Error(`Workspace save failed (${response.status}).`);
+    const result = await response.json();
+    serverRevision = result.revision;
+    localStorage.removeItem(STORE_KEY);
+  }).catch(error => {
+    console.warn('Could not sync Coatline data.', error.message);
+    showToast(`${error.message} Your browser backup is retained.`, true);
+  });
+  return syncQueue;
 }
 
 function projectName(id) { return projectById(id)?.name || 'Removed project'; }
@@ -87,25 +115,17 @@ function materialName(id) { return materialById(id)?.name || 'Removed material';
 function projectSpend(id) { return state.issuances.filter(item => item.projectId === id).reduce((sum, item) => sum + item.qty * item.unitPrice, 0); }
 function initials(name) { return name.split(/\s+/).slice(0, 2).map(part => part[0] || '').join('').toUpperCase(); }
 
-function setRole(role) {
-  state.role = role;
-  persist();
-  const allowed = allNav.filter(item => item.roles.includes(role)).map(item => item.id);
-  if (!allowed.includes(currentPage)) currentPage = role === 'Labour' ? 'overview' : 'overview';
-  render();
-}
-
 function renderNav() {
   const nav = allNav.filter(item => item.roles.includes(state.role));
   $('#primary-nav').innerHTML = nav.map(item => `<button class="nav-item ${currentPage === item.id ? 'active' : ''}" type="button" data-page="${item.id}"><span class="nav-icon">${item.icon}</span><span>${item.label}</span>${item.id === 'requests' && requestPending().length && canManage() ? `<span class="nav-count">${requestPending().length}</span>` : ''}</button>`).join('');
 }
 
 function render() {
-  const user = users[state.role];
-  $('#role-select').value = state.role;
-  $('#user-avatar').textContent = user.initials;
-  $('#user-name').childNodes[0].textContent = user.name;
-  $('#user-role').textContent = roleLabels[state.role];
+  if (!sessionUser) return;
+  state.role = sessionUser.role;
+  $('#user-avatar').textContent = initials(sessionUser.name);
+  $('#user-name').childNodes[0].textContent = sessionUser.name;
+  $('#user-role').textContent = roleLabels[sessionUser.role] || sessionUser.role;
   const activeNav = allNav.find(item => item.id === currentPage);
   $('#page-crumb').textContent = activeNav?.label || 'Overview';
   renderNav();
@@ -143,21 +163,21 @@ function renderOverview() {
   const cards = `<div class="stats-grid">${statCard('ACTIVE PROJECTS', state.projects.filter(project => project.status === 'Active').length, `${state.projects.length} total`)}${statCard('PENDING REQUESTS', requestPending().length, 'Awaiting review')}${statCard('MATERIALS ISSUED', money(issueTotal), 'Across all sites')}${statCard('LOW STOCK ITEMS', state.materials.filter(item => item.stock <= item.reorder).length, 'Need replenishment')}</div>`;
   const projectsPanel = `<section class="panel"><header class="panel-header"><div><h2 class="panel-title">Active sites</h2><p class="panel-caption">Project progress and issued material value</p></div><button class="button button-text button-small" data-page="projects" type="button">All projects →</button></header><div class="panel-body">${projectRows(projects, true)}</div></section>`;
   const requestsPanel = `<section class="panel"><header class="panel-header"><div><h2 class="panel-title">${state.role === 'Accountant' ? 'Recently issued' : 'Needs your review'}</h2><p class="panel-caption">${state.role === 'Accountant' ? 'Latest material request updates' : 'Labour material requests'}</p></div><button class="button button-text button-small" data-page="requests" type="button">View all →</button></header><div class="panel-body">${requestCards(requests, true)}</div></section>`;
-  return `${pageHeading('SUNDAY, DECEMBER 6, 2026', `Good ${new Date().getHours() < 12 ? 'morning' : 'afternoon'}, ${users[state.role].name.split(' ')[0]}`, 'Here’s what’s happening across your paint projects today.', state.role === 'Accountant' ? '' : `<button class="button button-primary" type="button" data-action="new-project"><span>＋</span> New project</button>`)}${cards}<div class="dashboard-grid">${projectsPanel}${requestsPanel}</div>`;
+  return `${pageHeading('FIELD OPERATIONS', `Good ${new Date().getHours() < 12 ? 'morning' : 'afternoon'}, ${escapeHtml(sessionUser.name.split(' ')[0])}`, 'Here’s what’s happening across your paint projects today.', state.role === 'Accountant' || state.role === 'Labour' ? '' : `<button class="button button-primary" type="button" data-action="new-project"><span>＋</span> New project</button>`)}${cards}<div class="dashboard-grid">${projectsPanel}${requestsPanel}</div>`;
 }
 
 function renderLabourHome() {
-  const myProjects = state.projects.filter(project => project.labour.includes('Ravi Kumar') && project.status !== 'Complete');
-  const myRequests = state.requests.filter(request => request.labour === 'Ravi Kumar').slice().reverse();
-  const issued = state.issuances.filter(item => item.issuedTo === 'Ravi Kumar');
-  const banner = `<section class="labour-banner"><div><h2>Good ${new Date().getHours() < 12 ? 'morning' : 'day'}, Ravi</h2><p>${myProjects.length} active sites · ${issued.reduce((total, item) => total + item.qty, 0)} items issued to you</p></div><button class="button button-lime" type="button" data-action="new-request"><span>＋</span> Request materials</button></section>`;
+  const myProjects = state.projects.filter(project => project.labour.includes(sessionUser.name) && project.status !== 'Complete');
+  const myRequests = state.requests.filter(request => request.labour === sessionUser.name).slice().reverse();
+  const issued = state.issuances.filter(item => item.issuedTo === sessionUser.name);
+  const banner = `<section class="labour-banner"><div><h2>Good ${new Date().getHours() < 12 ? 'morning' : 'day'}, ${escapeHtml(sessionUser.name.split(' ')[0])}</h2><p>${myProjects.length} active sites · ${issued.reduce((total, item) => total + item.qty, 0)} items issued to you</p></div><button class="button button-lime" type="button" data-action="new-request"><span>＋</span> Request materials</button></section>`;
   const sitePanel = `<section class="panel"><header class="panel-header"><div><h2 class="panel-title">My active sites</h2><p class="panel-caption">Projects assigned to you</p></div></header><div class="panel-body">${projectRows(myProjects, true)}</div></section>`;
   const reqPanel = `<section class="panel"><header class="panel-header"><div><h2 class="panel-title">My material requests</h2><p class="panel-caption">Track what you asked for and what was issued</p></div><button class="button button-text button-small" data-page="requests" type="button">View all →</button></header><div class="panel-body">${myRequests.length ? myRequests.slice(0, 4).map(request => `<div class="activity-row"><div><strong>${request.id}</strong> · ${escapeHtml(projectName(request.projectId))}<span style="display:block;margin-top:4px">${request.items.map(item => `${item.qty}× ${escapeHtml(materialName(item.materialId))}`).join(' · ')}</span></div><span class="project-status ${request.status === 'Pending' ? 'status-planning' : request.status === 'Issued' ? 'status-active' : 'status-complete'}">${escapeHtml(request.status)}</span></div>`).join('') : '<div class="empty-state">No requests submitted yet.</div>'}</div></section>`;
   return `${pageHeading('FIELD DESK', 'Your work, at a glance', 'Project assignments and material updates.')}${banner}<div class="dashboard-grid">${sitePanel}${reqPanel}</div>`;
 }
 
 function renderProjects() {
-  const filtered = state.projects.filter(project => (state.role !== 'Labour' || project.labour.includes('Ravi Kumar')) && [project.name, project.client, project.site, project.manager].join(' ').toLowerCase().includes(projectSearch.toLowerCase()));
+  const filtered = state.projects.filter(project => (state.role !== 'Labour' || project.labour.includes(sessionUser.name)) && [project.name, project.client, project.site, project.manager].join(' ').toLowerCase().includes(projectSearch.toLowerCase()));
   const action = state.role === 'Accountant' || state.role === 'Labour' ? '' : `<button class="button button-primary" type="button" data-action="new-project"><span>＋</span> New project</button>`;
   const toolbar = `<div class="section-toolbar"><input class="search-input" id="project-search" type="search" placeholder="Search projects or sites" value="${escapeHtml(projectSearch)}"><select class="filter-select" id="project-status"><option value="">All statuses</option>${['Active', 'Planning', 'Complete'].map(status => `<option>${status}</option>`).join('')}</select></div>`;
   return `${pageHeading('WORKSITES', 'Projects & sites', `${state.projects.length} projects · ${state.projects.filter(project => project.status === 'Active').length} currently active`, action)}<div class="panel"><div class="panel-header"><div><h2 class="panel-title">Project register</h2><p class="panel-caption">Client, site, delivery status and material cost</p></div>${toolbar}</div><div class="table-wrap"><table><thead><tr><th>Project / client</th><th>Site location</th><th>Manager</th><th>Dates</th><th>Material spend</th><th>Progress</th><th>Status</th></tr></thead><tbody>${filtered.length ? filtered.map(project => `<tr><td class="td-main">${escapeHtml(project.name)}<span class="td-sub">${escapeHtml(project.client)} · ${project.id}</span></td><td>${escapeHtml(project.site)}</td><td>${escapeHtml(project.manager)}</td><td>${dateLabel(project.startDate)}<span class="td-sub">to ${dateLabel(project.endDate)}</span></td><td class="td-main">${money(projectSpend(project.id))}</td><td><span class="stock-meter"><span style="width:${project.progress}%"></span></span>${project.progress}%</td><td><span class="project-status ${project.status === 'Active' ? 'status-active' : project.status === 'Planning' ? 'status-planning' : 'status-complete'}">${escapeHtml(project.status)}</span></td></tr>`).join('') : '<tr><td colspan="7" class="table-empty">No matching projects.</td></tr>'}</tbody></table></div></div>`;
@@ -191,7 +211,7 @@ function renderMaterials() {
 }
 
 function renderRequests() {
-  const requests = state.role === 'Labour' ? state.requests.filter(request => request.labour === 'Ravi Kumar').slice().reverse() : state.requests.slice().reverse();
+  const requests = state.role === 'Labour' ? state.requests.filter(request => request.labour === sessionUser.name).slice().reverse() : state.requests.slice().reverse();
   const action = state.role === 'Labour' ? `<button class="button button-primary" type="button" data-action="new-request"><span>＋</span> New request</button>` : '';
   return `${pageHeading(state.role === 'Labour' ? 'FIELD DESK' : 'WAREHOUSE WORKFLOW', state.role === 'Labour' ? 'My requests' : 'Material requests', state.role === 'Labour' ? 'Check status and quantities approved for issue.' : `${requestPending().length} requests waiting for your review.`, action)}<div class="request-list">${requestCards(requests)}</div>`;
 }
@@ -232,19 +252,13 @@ function renderReports() {
 }
 
 function renderTeam() {
-  const team = [
-    { name: 'Meera Shah', role: 'Super Admin', email: 'meera@coatline.in', initials: 'MS', color: '#e9e9d1' },
-    { name: 'Aarav Kumar', role: 'Admin', email: 'aarav@coatline.in', initials: 'AK', color: '#f1e4d8' },
-    { name: 'Nisha Prasad', role: 'Accountant', email: 'nisha@coatline.in', initials: 'NP', color: '#dcebf0' },
-    { name: 'Ravi Kumar', role: 'Labour', email: 'ravi@field team', initials: 'RK', color: '#f3e2e1' },
-    { name: 'Suresh N.', role: 'Labour', email: 'suresh@field team', initials: 'SN', color: '#e0eddf' },
-    { name: 'Manoj P.', role: 'Labour', email: 'manoj@field team', initials: 'MP', color: '#e5e0f0' }
-  ];
-  return `${pageHeading('PEOPLE & ACCESS', 'Team', 'Workspace members and their current access levels.')}<div class="team-grid">${team.map(member => `<article class="team-member"><span class="avatar" style="background:${member.color};color:#46564d">${member.initials}</span><div><strong>${escapeHtml(member.name)}</strong><small>${escapeHtml(member.role)} · ${escapeHtml(member.email)}</small></div></article>`).join('')}</div>`;
+  const rows = teamUsers.map(member => `<tr><td class="td-main">${escapeHtml(member.name)}${member.demo ? '<span class="td-sub">Demo profile · set a password to enable login</span>' : ''}</td><td>${escapeHtml(member.email)}</td><td>${escapeHtml(member.role)}</td><td><span class="project-status ${member.active ? 'status-active' : 'status-complete'}">${member.active ? 'Active' : 'Inactive'}</span></td><td><div class="row-actions"><button class="button button-secondary button-small" type="button" data-edit-user="${escapeHtml(member.id)}">Edit</button><button class="button button-secondary button-small" type="button" data-toggle-user="${escapeHtml(member.id)}" data-active="${member.active}">${member.active ? 'Deactivate' : 'Restore'}</button></div></td></tr>`).join('');
+  const action = `<button class="button button-primary" type="button" data-action="new-user"><span>＋</span> Add user</button>`;
+  return `${pageHeading('PEOPLE & ACCESS', 'User management', `${teamUsers.length} accounts · Super Admin controls workspace access`, action)}<div class="panel"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="table-empty">No user accounts found.</td></tr>'}</tbody></table></div></div>`;
 }
 
 function projectOptions(selected = '') {
-  return state.projects.filter(project => project.status !== 'Complete' && (state.role !== 'Labour' || project.labour.includes('Ravi Kumar'))).map(project => `<option value="${project.id}" ${project.id === selected ? 'selected' : ''}>${escapeHtml(project.name)}</option>`).join('');
+  return state.projects.filter(project => project.status !== 'Complete' && (state.role !== 'Labour' || project.labour.includes(sessionUser.name))).map(project => `<option value="${project.id}" ${project.id === selected ? 'selected' : ''}>${escapeHtml(project.name)}</option>`).join('');
 }
 
 function materialOptions(selected = '') {
@@ -359,9 +373,62 @@ function restoreMaterial(materialId) {
   persist(); render(); showToast('Warehouse item restored to active inventory.');
 }
 
+async function refreshTeamUsers() {
+  const result = await apiRequest('/api/users');
+  teamUsers = result.users;
+}
+
+function showUserForm(userId = '') {
+  if (sessionUser?.role !== 'Super Admin') return;
+  const member = teamUsers.find(user => user.id === userId);
+  if (userId && !member) return showToast('User account not found.', true);
+  const editing = Boolean(member);
+  const roles = Object.keys(roleLabels).map(role => `<option value="${escapeHtml(role)}" ${member?.role === role ? 'selected' : ''}>${escapeHtml(role)}</option>`).join('');
+  const body = `<form id="user-form"><div class="form-grid"><div class="field full"><label for="user-name-input">Full name *</label><input id="user-name-input" name="name" required minlength="2" maxlength="80" value="${escapeHtml(member?.name || '')}"></div><div class="field full"><label for="user-email-input">Email *</label><input id="user-email-input" name="email" type="email" autocomplete="off" required maxlength="254" value="${escapeHtml(member?.email || '')}"></div><div class="field"><label for="user-role-input">Role *</label><select id="user-role-input" name="role" required>${roles}</select></div>${editing ? `<div class="field"><label for="user-active-input">Account status</label><select id="user-active-input" name="active"><option value="true" ${member.active ? 'selected' : ''}>Active</option><option value="false" ${!member.active ? 'selected' : ''}>Inactive</option></select></div>` : ''}<div class="field full"><label for="user-password-input">${editing ? 'Set or reset password' : 'Temporary password *'}</label><input id="user-password-input" name="password" type="password" autocomplete="new-password" ${editing ? '' : 'required'} minlength="12" maxlength="128" placeholder="${editing ? 'Leave blank to keep current password' : 'At least 12 characters'}"><span class="form-help">Passwords must contain at least 12 characters.</span></div></div><div class="modal-footer"><button class="button button-secondary" type="button" data-close-modal>Cancel</button><button class="button button-primary" type="submit">${editing ? 'Save user' : 'Create user'}</button></div></form>`;
+  openModal(editing ? 'Edit user account' : 'Create user account', editing ? 'Update profile, role, access or reset the password.' : 'Create a workspace login and assign its role.', body);
+  $('#user-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const payload = { name: data.get('name').trim(), email: data.get('email').trim(), role: data.get('role') };
+    if (editing) payload.active = data.get('active') === 'true';
+    if (data.get('password')) payload.password = data.get('password');
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const result = await apiRequest(editing ? `/api/users/${encodeURIComponent(member.id)}` : '/api/users', {
+        method: editing ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (result.user.id === sessionUser.id) sessionUser = result.user;
+      await refreshTeamUsers();
+      closeModal(); render(); showToast(editing ? 'User account updated.' : 'User account created.');
+    } catch (error) {
+      button.disabled = false;
+      showToast(error.message, true);
+    }
+  });
+}
+
+async function toggleUserActive(userId, active) {
+  try {
+    await apiRequest(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active })
+    });
+    await refreshTeamUsers();
+    render();
+    showToast(active ? 'User account restored.' : 'User account deactivated.');
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
 function showProjectForm() {
   if (!canManage()) return;
-  openModal('Create a project', 'Add a site to your workspace.', `<form id="project-form"><div class="form-grid"><div class="field full"><label for="project-name">Project / site name *</label><input id="project-name" name="name" required maxlength="80" placeholder="e.g. Cedar Heights · Block B"></div><div class="field"><label for="project-client">Client *</label><input id="project-client" name="client" required maxlength="60" placeholder="Client or builder"></div><div class="field"><label for="project-manager">Project manager</label><input id="project-manager" name="manager" value="Aarav Kumar" maxlength="60"></div><div class="field full"><label for="project-location">Site location *</label><input id="project-location" name="site" required maxlength="100" placeholder="Area, city"></div><div class="field"><label for="project-start">Start date *</label><input id="project-start" name="startDate" type="date" required value="${today}"></div><div class="field"><label for="project-end">Target completion</label><input id="project-end" name="endDate" type="date"></div><div class="field"><label for="project-budget">Estimated budget (₹)</label><input id="project-budget" name="budget" type="number" min="0" step="1000" placeholder="0"></div><div class="field"><label for="project-labour">Assigned labour</label><select id="project-labour" name="labour"><option value="Ravi Kumar">Ravi Kumar</option><option value="Suresh N.">Suresh N.</option><option value="Manoj P.">Manoj P.</option></select></div></div><div class="modal-footer"><button class="button button-secondary" type="button" data-close-modal>Cancel</button><button class="button button-primary" type="submit">Create project</button></div></form>`);
+  openModal('Create a project', 'Add a site to your workspace.', `<form id="project-form"><div class="form-grid"><div class="field full"><label for="project-name">Project / site name *</label><input id="project-name" name="name" required maxlength="80" placeholder="e.g. Cedar Heights · Block B"></div><div class="field"><label for="project-client">Client *</label><input id="project-client" name="client" required maxlength="60" placeholder="Client or builder"></div><div class="field"><label for="project-manager">Project manager</label><input id="project-manager" name="manager" value="${escapeHtml(sessionUser.name)}" maxlength="60"></div><div class="field full"><label for="project-location">Site location *</label><input id="project-location" name="site" required maxlength="100" placeholder="Area, city"></div><div class="field"><label for="project-start">Start date *</label><input id="project-start" name="startDate" type="date" required value="${today}"></div><div class="field"><label for="project-end">Target completion</label><input id="project-end" name="endDate" type="date"></div><div class="field"><label for="project-budget">Estimated budget (₹)</label><input id="project-budget" name="budget" type="number" min="0" step="1000" placeholder="0"></div><div class="field"><label for="project-labour">Assigned labour</label><select id="project-labour" name="labour">${teamRoster.map(member => `<option value="${escapeHtml(member.name)}">${escapeHtml(member.name)}</option>`).join('')}</select></div></div><div class="modal-footer"><button class="button button-secondary" type="button" data-close-modal>Cancel</button><button class="button button-primary" type="submit">Create project</button></div></form>`);
   $('#project-form').addEventListener('submit', event => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -374,7 +441,7 @@ function showProjectForm() {
 
 function showIssueForm(materialId = '') {
   if (!canManage()) return;
-  const issueBody = `<form id="issue-form"><div class="form-grid"><div class="field full"><label for="issue-project">Project / site *</label><select id="issue-project" name="projectId" required><option value="">Choose a project</option>${projectOptions()}</select></div><div class="field full"><label for="issue-material">Material *</label><select id="issue-material" name="materialId" required><option value="">Choose material</option>${materialOptions(materialId)}</select><span class="form-help" id="issue-stock-hint">Select a material to check available warehouse stock.</span></div><div class="field"><label for="issue-qty">Quantity *</label><input id="issue-qty" name="qty" type="number" min="1" step="1" required placeholder="Quantity"></div><div class="field"><label for="issue-date">Issue date *</label><input id="issue-date" name="date" type="date" required value="${today}"></div><div class="field full"><label for="issue-labour">Issued to *</label><select id="issue-labour" name="issuedTo" required><option>Ravi Kumar</option><option>Suresh N.</option><option>Manoj P.</option></select></div></div><div class="modal-footer"><button class="button button-secondary" type="button" data-close-modal>Cancel</button><button class="button button-primary" type="submit">Confirm issue</button></div></form>`;
+  const issueBody = `<form id="issue-form"><div class="form-grid"><div class="field full"><label for="issue-project">Project / site *</label><select id="issue-project" name="projectId" required><option value="">Choose a project</option>${projectOptions()}</select></div><div class="field full"><label for="issue-material">Material *</label><select id="issue-material" name="materialId" required><option value="">Choose material</option>${materialOptions(materialId)}</select><span class="form-help" id="issue-stock-hint">Select a material to check available warehouse stock.</span></div><div class="field"><label for="issue-qty">Quantity *</label><input id="issue-qty" name="qty" type="number" min="1" step="1" required placeholder="Quantity"></div><div class="field"><label for="issue-date">Issue date *</label><input id="issue-date" name="date" type="date" required value="${today}"></div><div class="field full"><label for="issue-labour">Issued to *</label><select id="issue-labour" name="issuedTo" required>${teamRoster.map(member => `<option>${escapeHtml(member.name)}</option>`).join('')}</select></div></div><div class="modal-footer"><button class="button button-secondary" type="button" data-close-modal>Cancel</button><button class="button button-primary" type="submit">Confirm issue</button></div></form>`;
   openModal('Issue materials', 'Record a direct warehouse issue to a project and crew member.', issueBody);
   const materialSelect = $('#issue-material');
   const hint = $('#issue-stock-hint');
@@ -422,7 +489,7 @@ function showRequestForm() {
     if (materials.some(item => !item.materialId || item.qty < 1)) return showToast('Complete every material and quantity row.', true);
     const combined = new Map();
     materials.forEach(item => combined.set(item.materialId, (combined.get(item.materialId) || 0) + item.qty));
-    state.requests.push({ id: `R-${209 + state.requests.length}`, projectId: form.elements.projectId.value, labour: 'Ravi Kumar', date: today, note: form.elements.note.value.trim(), status: 'Pending', items: [...combined].map(([materialId, qty]) => ({ materialId, qty })) });
+    state.requests.push({ id: `R-${209 + state.requests.length}`, projectId: form.elements.projectId.value, labour: sessionUser.name, date: today, note: form.elements.note.value.trim(), status: 'Pending', items: [...combined].map(([materialId, qty]) => ({ materialId, qty })) });
     persist(); closeModal(); currentPage = 'requests'; render(); showToast('Request sent to the admin for review.');
   });
 }
@@ -479,12 +546,91 @@ function applyReportFilters() {
   $('#report-to').value = saved.to;
 }
 
+async function apiRequest(path, options = {}) {
+  const response = await fetch(path, { credentials: 'same-origin', ...options });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
+  return result;
+}
+
+function renderAuthScreen(setupRequired, errorMessage = '') {
+  sessionUser = null;
+  $('#app-shell').hidden = true;
+  const isSetup = Boolean(setupRequired);
+  $('#auth-root').innerHTML = `<main class="auth-screen"><section class="auth-panel"><a class="brand auth-brand" href="#" aria-label="Coatline"><span class="brand-mark">C<span></span></span><span class="brand-name">coatline<small>FIELD OPERATIONS</small></span></a><div class="eyebrow">${isSetup ? 'WORKSPACE SETUP' : 'SECURE WORKSPACE'}</div><h1>${isSetup ? 'Create your Super Admin account' : 'Sign in to Coatline'}</h1><p class="page-subtitle">${isSetup ? 'This first account will manage users and workspace access.' : 'Use the email and password assigned by your workspace administrator.'}</p>${errorMessage ? `<p class="auth-error" role="alert">${escapeHtml(errorMessage)}</p>` : ''}<form id="auth-form" class="auth-form">${isSetup ? `<div class="field"><label for="auth-name">Full name</label><input id="auth-name" name="name" autocomplete="name" required minlength="2" maxlength="80"></div>` : ''}<div class="field"><label for="auth-email">Email</label><input id="auth-email" name="email" type="email" autocomplete="username" required maxlength="254"></div><div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" autocomplete="${isSetup ? 'new-password' : 'current-password'}" required minlength="${isSetup ? '12' : '1'}" maxlength="128"></div>${isSetup ? `<div class="field"><label for="auth-confirm">Confirm password</label><input id="auth-confirm" name="confirm" type="password" autocomplete="new-password" required minlength="12" maxlength="128"><span class="form-help">Use at least 12 characters.</span></div>` : ''}<button class="button button-primary auth-submit" type="submit">${isSetup ? 'Create Super Admin account' : 'Sign in'}</button></form></section><div class="auth-foot">Coatline · Field operations</div></main>`;
+  $('#auth-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const password = data.get('password');
+    if (isSetup && password !== data.get('confirm')) return renderAuthScreen(true, 'Passwords do not match.');
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      const path = isSetup ? '/api/auth/setup' : '/api/auth/login';
+      const result = await apiRequest(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: data.get('name'), email: data.get('email'), password }) });
+      await enterWorkspace(result.user);
+    } catch (error) {
+      renderAuthScreen(isSetup, error.message);
+    }
+  });
+}
+
+async function enterWorkspace(user) {
+  sessionUser = user;
+  state.role = user.role;
+  try {
+    const result = await apiRequest('/api/state');
+    serverRevision = Number(result.revision) || 0;
+    if (result.state) {
+      state = normalizeState(result.state);
+      state.role = user.role;
+      localStorage.removeItem(STORE_KEY);
+    } else {
+      state = loadState();
+      state.role = user.role;
+      await persist();
+    }
+    if (user.role === 'Super Admin') {
+      const data = await apiRequest('/api/users');
+      teamUsers = data.users;
+    }
+    const roster = await apiRequest('/api/directory/labour');
+    teamRoster = roster.users;
+    $('#auth-root').innerHTML = '';
+    $('#app-shell').hidden = false;
+    render();
+  } catch (error) {
+    renderAuthScreen(false, error.message);
+  }
+}
+
+async function initializeWorkspace() {
+  try {
+    const status = await apiRequest('/api/auth/session');
+    if (!status.authenticated) return renderAuthScreen(status.setupRequired);
+    await enterWorkspace(status.user);
+  } catch (error) {
+    renderAuthScreen(false, `Workspace server unavailable: ${error.message}`);
+  }
+}
+
+async function logout() {
+  try { await apiRequest('/api/auth/logout', { method: 'POST' }); }
+  catch (error) { console.warn('Server sign out failed.', error.message); }
+  localStorage.removeItem(STORE_KEY);
+  teamUsers = [];
+  teamRoster = [];
+  currentPage = 'overview';
+  renderAuthScreen(false);
+}
+
 document.addEventListener('click', event => {
   const pageButton = event.target.closest('[data-page]');
   if (pageButton) { currentPage = pageButton.dataset.page; render(); return; }
   const actionButton = event.target.closest('[data-action]');
   if (actionButton) {
-    const actions = { 'new-project': showProjectForm, 'new-material': () => showMaterialForm(), 'issue-material': () => showIssueForm(), 'new-request': showRequestForm, 'export-report': exportReport, notifications: () => showToast(`${requestPending().length} material request${requestPending().length === 1 ? '' : 's'} need review.`), help: () => showToast('Contact your workspace administrator for support.') };
+    const actions = { 'new-project': showProjectForm, 'new-material': () => showMaterialForm(), 'new-user': () => showUserForm(), 'issue-material': () => showIssueForm(), 'new-request': showRequestForm, 'export-report': exportReport, logout, notifications: () => showToast(`${requestPending().length} material request${requestPending().length === 1 ? '' : 's'} need review.`), help: () => showToast('Contact your workspace administrator for support.') };
     actions[actionButton.dataset.action]?.(); return;
   }
   const editMaterial = event.target.closest('[data-edit-material]');
@@ -493,6 +639,10 @@ document.addEventListener('click', event => {
   if (receiveItem) { receiveMaterialStock(receiveItem.dataset.receiveItem); return; }
   const receiptHistory = event.target.closest('[data-material-history]');
   if (receiptHistory) { showReceiptHistory(receiptHistory.dataset.materialHistory); return; }
+  const editUser = event.target.closest('[data-edit-user]');
+  if (editUser) { showUserForm(editUser.dataset.editUser); return; }
+  const toggleUser = event.target.closest('[data-toggle-user]');
+  if (toggleUser) { toggleUserActive(toggleUser.dataset.toggleUser, toggleUser.dataset.active !== 'true'); return; }
   const archiveItem = event.target.closest('[data-archive-material]');
   if (archiveItem) { archiveMaterial(archiveItem.dataset.archiveMaterial); return; }
   const restoreItem = event.target.closest('[data-restore-material]');
@@ -508,10 +658,9 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('change', event => {
-  if (event.target.id === 'role-select') setRole(event.target.value);
   if (event.target.id === 'project-status') {
     const status = event.target.value;
-    const rows = [...state.projects].filter(project => (state.role !== 'Labour' || project.labour.includes('Ravi Kumar')) && [project.name, project.client, project.site, project.manager].join(' ').toLowerCase().includes(projectSearch.toLowerCase()) && (!status || project.status === status));
+    const rows = [...state.projects].filter(project => (state.role !== 'Labour' || project.labour.includes(sessionUser.name)) && [project.name, project.client, project.site, project.manager].join(' ').toLowerCase().includes(projectSearch.toLowerCase()) && (!status || project.status === status));
     const tbody = $('#page-content tbody');
     if (tbody) tbody.innerHTML = rows.length ? rows.map(project => `<tr><td class="td-main">${escapeHtml(project.name)}<span class="td-sub">${escapeHtml(project.client)} · ${project.id}</span></td><td>${escapeHtml(project.site)}</td><td>${escapeHtml(project.manager)}</td><td>${dateLabel(project.startDate)}<span class="td-sub">to ${dateLabel(project.endDate)}</span></td><td class="td-main">${money(projectSpend(project.id))}</td><td><span class="stock-meter"><span style="width:${project.progress}%"></span></span>${project.progress}%</td><td><span class="project-status ${project.status === 'Active' ? 'status-active' : project.status === 'Planning' ? 'status-planning' : 'status-complete'}">${escapeHtml(project.status)}</span></td></tr>`).join('') : '<tr><td colspan="7" class="table-empty">No matching projects.</td></tr>';
   }
@@ -527,7 +676,7 @@ document.addEventListener('input', event => {
   if (event.target.id === 'project-search') {
     projectSearch = event.target.value;
     const status = $('#project-status')?.value || '';
-    const rows = state.projects.filter(project => (state.role !== 'Labour' || project.labour.includes('Ravi Kumar')) && [project.name, project.client, project.site, project.manager].join(' ').toLowerCase().includes(projectSearch.toLowerCase()) && (!status || project.status === status));
+    const rows = state.projects.filter(project => (state.role !== 'Labour' || project.labour.includes(sessionUser.name)) && [project.name, project.client, project.site, project.manager].join(' ').toLowerCase().includes(projectSearch.toLowerCase()) && (!status || project.status === status));
     const tbody = $('#page-content tbody');
     if (tbody) tbody.innerHTML = rows.length ? rows.map(project => `<tr><td class="td-main">${escapeHtml(project.name)}<span class="td-sub">${escapeHtml(project.client)} · ${project.id}</span></td><td>${escapeHtml(project.site)}</td><td>${escapeHtml(project.manager)}</td><td>${dateLabel(project.startDate)}<span class="td-sub">to ${dateLabel(project.endDate)}</span></td><td class="td-main">${money(projectSpend(project.id))}</td><td><span class="stock-meter"><span style="width:${project.progress}%"></span></span>${project.progress}%</td><td><span class="project-status ${project.status === 'Active' ? 'status-active' : project.status === 'Planning' ? 'status-planning' : 'status-complete'}">${escapeHtml(project.status)}</span></td></tr>`).join('') : '<tr><td colspan="7" class="table-empty">No matching projects.</td></tr>';
   }
@@ -537,4 +686,5 @@ document.addEventListener('input', event => {
   }
 });
 
-render();
+$('#page-content').innerHTML = '<div class="empty-state">Connecting to your shared workspace…</div>';
+initializeWorkspace();
