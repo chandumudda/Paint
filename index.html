@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#183b34">
+  <title>Coatline | Field operations</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="Coatline overview">
+        <span class="brand-mark">C<span></span></span>
+        <span class="brand-name">coatline<small>FIELD OPERATIONS</small></span>
+      </a>
+      <div class="workspace-label">WORKSPACE</div>
+      <nav class="primary-nav" id="primary-nav" aria-label="Main navigation"></nav>
+      <div class="sidebar-bottom">
+        <div class="warehouse-status"><span class="status-dot"></span><span>Warehouse online<small>Inventory synced just now</small></span></div>
+        <button class="help-link" type="button" data-action="help">? <span>Help & support</span></button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="breadcrumbs"><span>Coatline</span><span class="crumb-slash">/</span><strong id="page-crumb">Overview</strong></div>
+        <div class="topbar-actions">
+          <label class="role-switch"><span>VIEW AS</span><select id="role-select" aria-label="Switch user role"><option>Admin</option><option>Super Admin</option><option>Accountant</option><option>Labour</option></select></label>
+          <button class="icon-button notification-button" type="button" aria-label="Notifications" data-action="notifications"><span class="bell-icon">◌</span><i></i></button>
+          <div class="user-chip"><span class="avatar" id="user-avatar">AK</span><span class="user-name" id="user-name">Aarav K.<small id="user-role">Administrator</small></span><span class="chevron">⌄</span></div>
+        </div>
+      </header>
+      <section id="page-content" class="page-content" aria-live="polite"></section>
+    </main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
