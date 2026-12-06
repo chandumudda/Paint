@@ -2,6 +2,13 @@
 
 Paint contractor project, warehouse, labour-request, and reporting app.
 
+## Architecture
+
+- `coatline/presentation/http_handler.py` handles HTTP routes, cookies, request validation, and responses.
+- `coatline/services/` contains authentication, user-management, authorization, and workspace rules.
+- `coatline/data/mongo_repository.py` owns MongoDB collections, migration, and transactional persistence.
+- `server.py` is the composition root that configures and starts the layers.
+
 ## Run locally
 
 1. Make sure `.env` contains `MONGODB_URI` with a MongoDB connection string. Keep this value private; `.env` is ignored by Git.
